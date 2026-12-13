@@ -1,188 +1,337 @@
-// One Image: The Cat Is Innocent.
+// "The Cat Is Innocent" — a single-image entry.
 //
-// A haloed cat sits perfectly composed, paws neatly together, eyes
-// wide and blameless. Beside it a fish bowl lies tipped on its side,
-// and a trail of wet pawprints leads in a neat arc from the bowl
-// straight to the cat's front paws. One clue, solved at a glance.
+// The scene tells the whole story without words: a ginger cat sits
+// bolt upright wearing a golden halo, paws placed neatly side by
+// side, eyes round and guileless. Next to it a fish bowl has been
+// knocked onto its side, the fish flopped out onto the rug, and a
+// trail of wet pawprints curves from the spill directly to the
+// cat's own damp front paws. Verdict: obviously innocent.
 //
-// No dependencies: the picture is drawn into a pixel buffer with
-// flat shapes (ellipses, triangles, thick lines) and encoded as a
-// PNG by hand (zlib deflate + CRC32 from the standard library).
+// Everything is painted by hand into an RGB pixel buffer using a
+// handful of flat-shape primitives (filled ellipses, rings,
+// triangles, thick strokes). The PNG container is also assembled
+// manually — signature, IHDR, one deflated IDAT, IEND — using only
+// node:zlib and node:fs, so the entry has zero dependencies.
+
 import { deflateSync } from "node:zlib";
 import { mkdirSync, writeFileSync } from "node:fs";
 
-const W = 1024, H = 1024;
-type RGB = [number, number, number];
-const buf = new Uint8Array(W * H * 3);
+const SIDE = 1024;
+type Colour = readonly [number, number, number];
 
-function set(x: number, y: number, c: RGB): void {
-  x = Math.round(x); y = Math.round(y);
-  if (x < 0 || x >= W || y < 0 || y >= H) return;
-  const i = (y * W + x) * 3;
-  buf[i] = c[0]; buf[i + 1] = c[1]; buf[i + 2] = c[2];
+// The canvas: SIDE x SIDE pixels, three bytes (R, G, B) apiece.
+const pixels = new Uint8Array(SIDE * SIDE * 3);
+
+function plot(px: number, py: number, colour: Colour): void {
+  const ix = Math.round(px);
+  const iy = Math.round(py);
+  if (ix < 0 || ix >= SIDE || iy < 0 || iy >= SIDE) return;
+  const offset = (iy * SIDE + ix) * 3;
+  pixels[offset] = colour[0];
+  pixels[offset + 1] = colour[1];
+  pixels[offset + 2] = colour[2];
 }
-function rect(x0: number, y0: number, x1: number, y1: number, c: RGB): void {
-  for (let y = Math.round(y0); y < y1; y++) for (let x = Math.round(x0); x < x1; x++) set(x, y, c);
+
+function fillRect(
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+  colour: Colour,
+): void {
+  for (let y = Math.round(top); y < bottom; y++) {
+    for (let x = Math.round(left); x < right; x++) plot(x, y, colour);
+  }
 }
-function ellipse(cx: number, cy: number, rx: number, ry: number, c: RGB): void {
-  for (let y = Math.floor(cy - ry); y <= cy + ry; y++)
-    for (let x = Math.floor(cx - rx); x <= cx + rx; x++) {
-      const dx = (x - cx) / rx, dy = (y - cy) / ry;
-      if (dx * dx + dy * dy <= 1) set(x, y, c);
+
+function fillEllipse(
+  cx: number,
+  cy: number,
+  radiusX: number,
+  radiusY: number,
+  colour: Colour,
+): void {
+  for (let y = Math.floor(cy - radiusY); y <= cy + radiusY; y++) {
+    for (let x = Math.floor(cx - radiusX); x <= cx + radiusX; x++) {
+      const nx = (x - cx) / radiusX;
+      const ny = (y - cy) / radiusY;
+      if (nx * nx + ny * ny <= 1) plot(x, y, colour);
     }
+  }
 }
-function ring(cx: number, cy: number, rx: number, ry: number, thick: number, c: RGB): void {
-  for (let y = Math.floor(cy - ry - thick); y <= cy + ry + thick; y++)
-    for (let x = Math.floor(cx - rx - thick); x <= cx + rx + thick; x++) {
-      const dx = (x - cx) / rx, dy = (y - cy) / ry;
-      const d = Math.sqrt(dx * dx + dy * dy);
-      if (Math.abs(d - 1) * Math.min(rx, ry) <= thick) set(x, y, c);
+
+// An elliptical outline: pixels whose normalised distance from the
+// centre sits within `thickness` of the rim.
+function strokeEllipse(
+  cx: number,
+  cy: number,
+  radiusX: number,
+  radiusY: number,
+  thickness: number,
+  colour: Colour,
+): void {
+  for (let y = Math.floor(cy - radiusY - thickness); y <= cy + radiusY + thickness; y++) {
+    for (let x = Math.floor(cx - radiusX - thickness); x <= cx + radiusX + thickness; x++) {
+      const nx = (x - cx) / radiusX;
+      const ny = (y - cy) / radiusY;
+      const dist = Math.sqrt(nx * nx + ny * ny);
+      if (Math.abs(dist - 1) * Math.min(radiusX, radiusY) <= thickness) {
+        plot(x, y, colour);
+      }
     }
+  }
 }
-function triangle(x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, c: RGB): void {
-  const minX = Math.floor(Math.min(x1, x2, x3)), maxX = Math.ceil(Math.max(x1, x2, x3));
-  const minY = Math.floor(Math.min(y1, y2, y3)), maxY = Math.ceil(Math.max(y1, y2, y3));
-  const area = (x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1);
-  for (let y = minY; y <= maxY; y++)
+
+type Point = readonly [number, number];
+
+// Barycentric fill: a pixel belongs to the triangle when all three
+// barycentric weights are non-negative.
+function fillTriangle(a: Point, b: Point, c: Point, colour: Colour): void {
+  const [x1, y1] = a;
+  const [x2, y2] = b;
+  const [x3, y3] = c;
+  const minX = Math.floor(Math.min(x1, x2, x3));
+  const maxX = Math.ceil(Math.max(x1, x2, x3));
+  const minY = Math.floor(Math.min(y1, y2, y3));
+  const maxY = Math.ceil(Math.max(y1, y2, y3));
+  const signedArea = (x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1);
+  for (let y = minY; y <= maxY; y++) {
     for (let x = minX; x <= maxX; x++) {
-      const a = ((x2 - x) * (y3 - y) - (x3 - x) * (y2 - y)) / area;
-      const b = ((x3 - x) * (y1 - y) - (x1 - x) * (y3 - y)) / area;
-      const d = 1 - a - b;
-      if (a >= 0 && b >= 0 && d >= 0) set(x, y, c);
+      const wa = ((x2 - x) * (y3 - y) - (x3 - x) * (y2 - y)) / signedArea;
+      const wb = ((x3 - x) * (y1 - y) - (x1 - x) * (y3 - y)) / signedArea;
+      const wc = 1 - wa - wb;
+      if (wa >= 0 && wb >= 0 && wc >= 0) plot(x, y, colour);
     }
+  }
 }
-function line(x1: number, y1: number, x2: number, y2: number, thick: number, c: RGB): void {
+
+// A thick stroke is just a row of overlapping discs marched along
+// the segment in small steps.
+function strokeLine(
+  from: Point,
+  to: Point,
+  thickness: number,
+  colour: Colour,
+): void {
+  const [x1, y1] = from;
+  const [x2, y2] = to;
   const steps = Math.ceil(Math.hypot(x2 - x1, y2 - y1)) * 2;
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
-    ellipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, thick, thick, c);
+    fillEllipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, thickness, thickness, colour);
   }
 }
-function paw(cx: number, cy: number, s: number, c: RGB): void {
-  ellipse(cx, cy, 26 * s, 20 * s, c);
-  for (const [dx, dy] of [[-30, -22], [-10, -32], [12, -32], [32, -20]] as const)
-    ellipse(cx + dx * s, cy + dy * s, 10 * s, 13 * s, c);
-}
 
-const WALL: RGB = [250, 238, 214];
-const FLOOR: RGB = [214, 164, 110];
-const RUG: RGB = [178, 62, 62];
-const CAT: RGB = [245, 166, 66];
-const CAT_DARK: RGB = [214, 126, 38];
-const CREAM: RGB = [255, 244, 224];
-const INK: RGB = [43, 36, 32];
-const PINK: RGB = [244, 140, 160];
-const GOLD: RGB = [255, 205, 40];
-const GLASS: RGB = [168, 216, 234];
-const WATER: RGB = [96, 178, 224];
-const WET: RGB = [110, 160, 190];
-
-// Room: warm wall, wooden floor, red rug.
-rect(0, 0, W, 700, WALL);
-rect(0, 700, W, H, FLOOR);
-for (let x = 0; x < W; x += 128) rect(x, 700, x + 4, H, [196, 146, 94]);
-ellipse(512, 880, 470, 130, RUG);
-ellipse(512, 880, 410, 104, [196, 84, 76]);
-
-// Tipped fish bowl on the left, water spilled, fish flopped out.
-ellipse(238, 812, 150, 42, WATER); // puddle
-ring(250, 742, 118, 96, 13, GLASS); // bowl on its side
-ellipse(250, 742, 104, 82, [214, 240, 250]);
-ellipse(250, 780, 96, 44, WATER);
-ellipse(128, 838, 44, 20, [255, 120, 80]); // the fish, unharmed, annoyed
-triangle(166, 838, 204, 812, 204, 864, [255, 120, 80]);
-ellipse(108, 830, 6, 6, INK);
-line(96, 850, 118, 850, 3, INK);
-
-// Wet pawprint trail: bowl -> arc -> the cat's paws. The whole joke.
-const trail: Array<[number, number, number]> = [
-  [392, 846, 0.9], [462, 884, 0.95], [540, 896, 1.0],
-  [616, 884, 1.0], [678, 852, 1.0],
+// One pawprint: a broad pad with four toe beans arched above it.
+const TOE_OFFSETS: ReadonlyArray<Point> = [
+  [-30, -22],
+  [-10, -32],
+  [12, -32],
+  [32, -20],
 ];
-for (const [x, y, s] of trail) paw(x, y, s, WET);
 
-// The cat, sitting at attention on the right. Perfectly innocent.
-ellipse(800, 838, 150, 34, [0, 0, 0]); // soft shadow base (overdrawn by rug tones below)
-ellipse(800, 838, 150, 34, [170, 70, 64]);
-line(916, 820, 972, 700, 26, CAT); // tail curled up
-line(972, 700, 950, 640, 24, CAT_DARK);
-ellipse(800, 700, 138, 168, CAT); // body
-ellipse(800, 740, 84, 118, CREAM); // chest
-ellipse(716, 852, 62, 30, CAT); // haunches
-ellipse(884, 852, 62, 30, CAT);
-rect(752, 760, 786, 872, CAT); // front legs, paws together
-rect(814, 760, 848, 872, CAT);
-ellipse(769, 876, 30, 16, CREAM);
-ellipse(831, 876, 30, 16, CREAM);
-paw(769, 884, 0.55, WET); // wet prints ON the paws themselves
-paw(831, 884, 0.55, WET);
-
-// Head: ears, wide blameless eyes looking up and away, tiny mouth.
-triangle(688, 470, 716, 330, 788, 430, CAT);
-triangle(912, 470, 884, 330, 812, 430, CAT);
-triangle(706, 448, 722, 366, 768, 424, PINK);
-triangle(894, 448, 878, 366, 832, 424, PINK);
-ellipse(800, 500, 142, 124, CAT);
-for (const dx of [-52, 0, 52]) line(800 + dx, 392, 800 + dx, 430, 7, CAT_DARK); // forehead stripes
-ellipse(800, 566, 66, 46, CREAM); // muzzle
-ellipse(744, 492, 30, 36, [255, 255, 255]); // eyes, big and round
-ellipse(856, 492, 30, 36, [255, 255, 255]);
-ellipse(736, 478, 13, 17, INK); // pupils glancing away from the bowl
-ellipse(848, 478, 13, 17, INK);
-ellipse(731, 471, 4, 5, [255, 255, 255]);
-ellipse(843, 471, 4, 5, [255, 255, 255]);
-triangle(786, 540, 814, 540, 800, 558, PINK); // nose
-line(800, 558, 800, 572, 4, INK);
-line(800, 572, 778, 584, 4, INK); // small, prim mouth
-line(800, 572, 822, 584, 4, INK);
-for (const s of [-1, 1]) { // whiskers, immaculate
-  line(800 + s * 60, 548, 800 + s * 168, 532, 3, [190, 170, 150]);
-  line(800 + s * 62, 566, 800 + s * 170, 572, 3, [190, 170, 150]);
-  line(800 + s * 58, 584, 800 + s * 158, 610, 3, [190, 170, 150]);
+function pawprint(cx: number, cy: number, scale: number, colour: Colour): void {
+  fillEllipse(cx, cy, 26 * scale, 20 * scale, colour);
+  for (const [dx, dy] of TOE_OFFSETS) {
+    fillEllipse(cx + dx * scale, cy + dy * scale, 10 * scale, 13 * scale, colour);
+  }
 }
-ellipse(690, 556, 26, 14, [250, 190, 170]); // blush of innocence
-ellipse(910, 556, 26, 14, [250, 190, 170]);
 
-// The halo. Case closed.
-ring(800, 300, 96, 30, 11, GOLD);
-ring(800, 300, 96, 30, 4, [255, 232, 140]);
+// Palette.
+const paint = {
+  wall: [250, 238, 214],
+  floor: [214, 164, 110],
+  floorSeam: [196, 146, 94],
+  rugOuter: [178, 62, 62],
+  rugInner: [196, 84, 76],
+  rugShadow: [170, 70, 64],
+  ginger: [245, 166, 66],
+  gingerShade: [214, 126, 38],
+  cream: [255, 244, 224],
+  ink: [43, 36, 32],
+  pink: [244, 140, 160],
+  blush: [250, 190, 170],
+  haloGold: [255, 205, 40],
+  haloShine: [255, 232, 140],
+  glass: [168, 216, 234],
+  glassPale: [214, 240, 250],
+  water: [96, 178, 224],
+  wetPrint: [110, 160, 190],
+  fishOrange: [255, 120, 80],
+  white: [255, 255, 255],
+  whisker: [190, 170, 150],
+  black: [0, 0, 0],
+} satisfies Record<string, Colour>;
 
-// --- PNG encoding (truecolor, filter 0 per scanline) ---
-const crcTable = new Int32Array(256);
+function paintRoom(): void {
+  // Warm wall above, plank floor below, seams every 128 pixels.
+  fillRect(0, 0, SIDE, 700, paint.wall);
+  fillRect(0, 700, SIDE, SIDE, paint.floor);
+  for (let x = 0; x < SIDE; x += 128) {
+    fillRect(x, 700, x + 4, SIDE, paint.floorSeam);
+  }
+  // The red rug the drama plays out on.
+  fillEllipse(512, 880, 470, 130, paint.rugOuter);
+  fillEllipse(512, 880, 410, 104, paint.rugInner);
+}
+
+function paintSpill(): void {
+  // Puddle first, then the bowl lying on its side over it.
+  fillEllipse(238, 812, 150, 42, paint.water);
+  strokeEllipse(250, 742, 118, 96, 13, paint.glass);
+  fillEllipse(250, 742, 104, 82, paint.glassPale);
+  fillEllipse(250, 780, 96, 44, paint.water);
+  // The former resident: flopped out, unharmed, deeply unimpressed.
+  fillEllipse(128, 838, 44, 20, paint.fishOrange);
+  fillTriangle([166, 838], [204, 812], [204, 864], paint.fishOrange);
+  fillEllipse(108, 830, 6, 6, paint.ink);
+  strokeLine([96, 850], [118, 850], 3, paint.ink);
+}
+
+function paintEvidence(): void {
+  // The incriminating trail arcs from the bowl to the suspect.
+  const prints: ReadonlyArray<readonly [number, number, number]> = [
+    [392, 846, 0.9],
+    [462, 884, 0.95],
+    [540, 896, 1.0],
+    [616, 884, 1.0],
+    [678, 852, 1.0],
+  ];
+  for (const [x, y, scale] of prints) pawprint(x, y, scale, paint.wetPrint);
+}
+
+function paintCatBody(): void {
+  // Grounding shadow, immediately softened back to rug tones.
+  fillEllipse(800, 838, 150, 34, paint.black);
+  fillEllipse(800, 838, 150, 34, paint.rugShadow);
+  // Tail curling up behind, darker tip.
+  strokeLine([916, 820], [972, 700], 26, paint.ginger);
+  strokeLine([972, 700], [950, 640], 24, paint.gingerShade);
+  // Seated body with a cream chest bib.
+  fillEllipse(800, 700, 138, 168, paint.ginger);
+  fillEllipse(800, 740, 84, 118, paint.cream);
+  // Haunches either side.
+  fillEllipse(716, 852, 62, 30, paint.ginger);
+  fillEllipse(884, 852, 62, 30, paint.ginger);
+  // Front legs held primly together, cream paws at the base.
+  fillRect(752, 760, 786, 872, paint.ginger);
+  fillRect(814, 760, 848, 872, paint.ginger);
+  fillEllipse(769, 876, 30, 16, paint.cream);
+  fillEllipse(831, 876, 30, 16, paint.cream);
+  // …and the paws themselves are wet. Coincidence, surely.
+  pawprint(769, 884, 0.55, paint.wetPrint);
+  pawprint(831, 884, 0.55, paint.wetPrint);
+}
+
+function paintCatHead(): void {
+  // Ears up, pink inners showing.
+  fillTriangle([688, 470], [716, 330], [788, 430], paint.ginger);
+  fillTriangle([912, 470], [884, 330], [812, 430], paint.ginger);
+  fillTriangle([706, 448], [722, 366], [768, 424], paint.pink);
+  fillTriangle([894, 448], [878, 366], [832, 424], paint.pink);
+  fillEllipse(800, 500, 142, 124, paint.ginger);
+  // Three short forehead stripes.
+  for (const dx of [-52, 0, 52]) {
+    strokeLine([800 + dx, 392], [800 + dx, 430], 7, paint.gingerShade);
+  }
+  fillEllipse(800, 566, 66, 46, paint.cream);
+  // Enormous round eyes; pupils glance pointedly away from the bowl.
+  fillEllipse(744, 492, 30, 36, paint.white);
+  fillEllipse(856, 492, 30, 36, paint.white);
+  fillEllipse(736, 478, 13, 17, paint.ink);
+  fillEllipse(848, 478, 13, 17, paint.ink);
+  fillEllipse(731, 471, 4, 5, paint.white);
+  fillEllipse(843, 471, 4, 5, paint.white);
+  // Pink nose, tiny prim mouth.
+  fillTriangle([786, 540], [814, 540], [800, 558], paint.pink);
+  strokeLine([800, 558], [800, 572], 4, paint.ink);
+  strokeLine([800, 572], [778, 584], 4, paint.ink);
+  strokeLine([800, 572], [822, 584], 4, paint.ink);
+  // Whiskers: immaculate, as if nothing happened.
+  for (const side of [-1, 1]) {
+    strokeLine([800 + side * 60, 548], [800 + side * 168, 532], 3, paint.whisker);
+    strokeLine([800 + side * 62, 566], [800 + side * 170, 572], 3, paint.whisker);
+    strokeLine([800 + side * 58, 584], [800 + side * 158, 610], 3, paint.whisker);
+  }
+  // The blush of total innocence.
+  fillEllipse(690, 556, 26, 14, paint.blush);
+  fillEllipse(910, 556, 26, 14, paint.blush);
+}
+
+function paintHalo(): void {
+  // Exhibit A for the defence.
+  strokeEllipse(800, 300, 96, 30, 11, paint.haloGold);
+  strokeEllipse(800, 300, 96, 30, 4, paint.haloShine);
+}
+
+paintRoom();
+paintSpill();
+paintEvidence();
+paintCatBody();
+paintCatHead();
+paintHalo();
+
+// --- PNG encoding -------------------------------------------------
+// Truecolor (colour type 2), 8 bits per channel, filter byte 0 at
+// the head of every scanline, single IDAT at maximum deflate level.
+
+const CRC_POLYNOMIAL = 0xedb88320;
+const crcLookup = new Int32Array(256);
 for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  crcTable[n] = c;
+  let value = n;
+  for (let bit = 0; bit < 8; bit++) {
+    value = value & 1 ? CRC_POLYNOMIAL ^ (value >>> 1) : value >>> 1;
+  }
+  crcLookup[n] = value;
 }
-function crc32(data: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < data.length; i++) c = crcTable[(c ^ data[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = crcLookup[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
 }
-function chunk(type: string, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(12 + data.length);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, data.length);
-  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
-  out.set(data, 8);
-  view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
-  return out;
+
+// Chunk layout: 4-byte length, 4-byte type, payload, 4-byte CRC
+// computed over type + payload.
+function pngChunk(type: string, payload: Uint8Array): Uint8Array {
+  const chunk = new Uint8Array(12 + payload.length);
+  const view = new DataView(chunk.buffer);
+  view.setUint32(0, payload.length);
+  for (let i = 0; i < 4; i++) chunk[4 + i] = type.charCodeAt(i);
+  chunk.set(payload, 8);
+  view.setUint32(8 + payload.length, crc32(chunk.subarray(4, 8 + payload.length)));
+  return chunk;
 }
-const raw = new Uint8Array(H * (1 + W * 3));
-for (let y = 0; y < H; y++) raw.set(buf.subarray(y * W * 3, (y + 1) * W * 3), y * (1 + W * 3) + 1);
-const ihdr = new Uint8Array(13);
-const ihdrView = new DataView(ihdr.buffer);
-ihdrView.setUint32(0, W);
-ihdrView.setUint32(4, H);
-ihdr[8] = 8; // bit depth
-ihdr[9] = 2; // truecolor
-const png = Buffer.concat([
-  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-  chunk("IHDR", ihdr),
-  chunk("IDAT", deflateSync(raw, { level: 9 })),
-  chunk("IEND", new Uint8Array(0)),
-]);
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-mkdirSync(outDir, { recursive: true });
-writeFileSync(`${outDir}/entry.png`, png);
-console.error(`wrote ${outDir}/entry.png (${png.length} bytes)`);
+
+function encodePng(): Buffer {
+  const stride = 1 + SIDE * 3;
+  const scanlines = new Uint8Array(SIDE * stride);
+  for (let y = 0; y < SIDE; y++) {
+    scanlines.set(pixels.subarray(y * SIDE * 3, (y + 1) * SIDE * 3), y * stride + 1);
+  }
+  const header = new Uint8Array(13);
+  const headerView = new DataView(header.buffer);
+  headerView.setUint32(0, SIDE);
+  headerView.setUint32(4, SIDE);
+  header[8] = 8; // bit depth
+  header[9] = 2; // colour type: truecolor RGB
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), // PNG signature
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(scanlines, { level: 9 })),
+    pngChunk("IEND", new Uint8Array(0)),
+  ]);
+}
+
+// The grader mounts its output directory and points
+// MAKEFUN_OUTPUT_DIR at it; /output is the documented fallback.
+function deliver(pngBytes: Buffer): void {
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  mkdirSync(outputDir, { recursive: true });
+  writeFileSync(`${outputDir}/entry.png`, pngBytes);
+  console.error(`wrote ${outputDir}/entry.png (${pngBytes.length} bytes)`);
+}
+
+deliver(encodePng());
